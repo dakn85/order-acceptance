@@ -22,19 +22,37 @@ async function until<T>(action: () => Promise<T>, predicate: (value: T) => boole
   return value;
 }
 
-async function decode(value: Buffer): Promise<{ schemaId: number; decoded: any }> {
-  if (value[0] !== 0) throw new Error('Expected Confluent Avro magic byte');
-  const schemaId = value.readUInt32BE(1);
-  const schemaResponse = await axios.get(`${registry}/schemas/ids/${schemaId}`);
-  return { schemaId, decoded: avro.Type.forSchema(JSON.parse(schemaResponse.data.schema)).fromBuffer(value.subarray(5)) };
+// One registry lookup per schema id, not one per message.
+const schemas = new Map<number, Promise<avro.Type>>();
+
+function schemaFor(schemaId: number): Promise<avro.Type> {
+  let schema = schemas.get(schemaId);
+  if (!schema) {
+    schema = axios.get(`${registry}/schemas/ids/${schemaId}`).then(response => avro.Type.forSchema(JSON.parse(response.data.schema)));
+    schema.catch(() => schemas.delete(schemaId));
+    schemas.set(schemaId, schema);
+  }
+  return schema;
 }
+
+/** Decodes a Confluent Avro message; anything else on the topic is skipped, not fatal. */
+async function decode(value: Buffer | null): Promise<{ schemaId: number; decoded: any } | null> {
+  if (!value || value.length < 5 || value[0] !== 0) return null;
+  const schemaId = value.readUInt32BE(1);
+  return { schemaId, decoded: (await schemaFor(schemaId)).fromBuffer(value.subarray(5)) };
+}
+
+/** Events older than the order cannot belong to it; the margin covers clock skew between runner and service. */
+const EVENT_CLOCK_MARGIN_MS = 60_000;
 
 export default class StepImplementation {
   private response!: AxiosResponse<any>;
   private order: any;
+  private submittedAt = 0;
 
   @Step('Customer <customer> submits a limit <side> order for <quantity> <instrument> at <price> EUR')
   public async submitOrder(customer: string, side: string, quantity: string, instrument: string, price: string) {
+    this.submittedAt = Date.now();
     this.response = await axios.post(`${api}/orders`, { customerId: customer, side, quantity: Number(quantity), instrument, limitPrice: Number(price) });
     this.order = this.response.data;
   }
@@ -48,18 +66,35 @@ export default class StepImplementation {
   @Step('An Avro order-created event exists for the order on topic <topic>')
   public async orderCreatedEvent(topic: string) {
     const kafka = new Kafka({ clientId: 'order-acceptance', brokers, logLevel: logLevel.NOTHING });
-    const consumer = kafka.consumer({ groupId: `acceptance-${Date.now()}` });
+    const groupId = `acceptance-${Date.now()}`;
+    /*
+      Start at the order, not at the beginning of the topic. Reading from the
+      beginning grew with every run: at 31,000 events the step spent its whole
+      timeout on old orders and never reached its own.
+    */
+    const admin = kafka.admin();
+    await admin.connect();
+    try {
+      const partitions = await admin.fetchTopicOffsetsByTimestamp(topic, this.submittedAt - EVENT_CLOCK_MARGIN_MS);
+      await admin.setOffsets({ groupId, topic, partitions });
+    } finally { await admin.disconnect(); }
+
+    const consumer = kafka.consumer({ groupId });
     await consumer.connect();
-    await consumer.subscribe({ topic, fromBeginning: true });
+    await consumer.subscribe({ topic, fromBeginning: false });
+    let timer: NodeJS.Timeout | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`No ${this.order.orderId} event on ${topic}`)), 12000);
+        timer = setTimeout(() => reject(new Error(`No ${this.order.orderId} event on ${topic}`)), 12000);
         consumer.run({ eachMessage: async ({ message }) => {
-          const event = await decode(message.value as Buffer);
-          if (event.decoded.orderId === this.order.orderId) { clearTimeout(timer); resolve(); }
+          const event = await decode(message.value);
+          if (event?.decoded.orderId === this.order.orderId) resolve();
         }}).catch(reject);
       });
-    } finally { await consumer.disconnect(); }
+    } finally {
+      clearTimeout(timer);
+      await consumer.disconnect();
+    }
   }
 
   @Step('The order is partially executed through Kafka')
