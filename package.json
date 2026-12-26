@@ -4,12 +4,12 @@
   "version": "1.0.0",
   "scripts": { "test": "gauge run specs" },
   "dependencies": {
-    "@playwright/test": "1.64.1",
+    "@playwright/test": "1.66.1",
     "avsc": "^5.7.9",
     "axios": "^1.19.0",
     "gauge-ts": "0.3.0",
     "kafkajs": "^2.2.4",
-    "playwright": "1.64.1",
+    "playwright": "1.66.1",
     "ts-node": "^10.9.2",
     "typescript": "^5.4.5"
   },
